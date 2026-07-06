@@ -57,7 +57,7 @@ def setup_tracing(app) -> bool:
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
     trace.set_tracer_provider(provider)
 
-    FastAPIInstrumentor.instrument_app(app)
+    FastAPIInstrumentor.instrument_app(app, excluded_urls="health,metrics")
 
     # Optional: psycopg2 instrumentation adds DB query spans when available.
     try:

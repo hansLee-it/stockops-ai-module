@@ -1,6 +1,9 @@
 """FastAPI application for demand forecasting with Facebook Prophet."""
 
+import asyncio
+import logging
 import os
+import secrets
 from typing import Any
 
 from dotenv import load_dotenv
@@ -19,6 +22,8 @@ from telemetry import setup_tracing
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 app = FastAPI(title="StockOps AI Forecasting Service", version="1.0.0")
 
 # Enable OpenTelemetry distributed tracing (no-op unless OTEL_EXPORTER_OTLP_ENDPOINT
@@ -32,15 +37,28 @@ tracer = trace.get_tracer(__name__)
 
 # --- API Key Authentication ---
 AI_MODULE_API_KEY = os.environ.get("AI_MODULE_API_KEY", "")
+AI_MODULE_DEV_MODE = os.environ.get("AI_MODULE_DEV_MODE", "").lower() == "true"
 API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+if not AI_MODULE_API_KEY:
+    if AI_MODULE_DEV_MODE:
+        logger.warning(
+            "AI_MODULE_API_KEY is not set and AI_MODULE_DEV_MODE=true; "
+            "all requests will be accepted without authentication (dev mode)."
+        )
+    else:
+        raise RuntimeError(
+            "AI_MODULE_API_KEY is not set. Set it to enable authentication, "
+            "or set AI_MODULE_DEV_MODE=true to explicitly allow unauthenticated access."
+        )
 
 
 async def verify_api_key(api_key: str | None = Depends(API_KEY_HEADER)) -> None:
     """Validate the X-API-Key header. Raises 401 if missing or invalid."""
     if not AI_MODULE_API_KEY:
-        # If no key is configured, allow all requests (dev mode)
+        # No key configured; only reachable in explicit dev mode (see startup check).
         return
-    if api_key is None or api_key != AI_MODULE_API_KEY:
+    if api_key is None or not secrets.compare_digest(api_key, AI_MODULE_API_KEY):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing API key",
@@ -106,7 +124,11 @@ async def predict(request: PredictRequest, _=Depends(verify_api_key)) -> Predict
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+        logger.exception("Forecast failed for product_id=%s", request.product_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error",
+        ) from exc
 
 
 @app.post("/predict/bulk", response_model=list[PredictResponse])
@@ -150,7 +172,11 @@ async def evaluate_model(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+        logger.exception("Evaluation failed for product_id=%s", product_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error",
+        ) from exc
 
 
 @app.get("/evaluate/history/{product_id}", response_model=EvaluateHistoryResponse)
@@ -166,7 +192,11 @@ async def evaluation_history(
             detail="limit must be between 1 and 100",
         )
     try:
-        history = fetch_evaluation_history(product_id, limit)
+        history = await asyncio.to_thread(fetch_evaluation_history, product_id, limit)
         return EvaluateHistoryResponse(product_id=product_id, history=history)
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+        logger.exception("Evaluation history fetch failed for product_id=%s", product_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error",
+        ) from exc

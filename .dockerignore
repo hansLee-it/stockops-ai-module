@@ -1,0 +1,21 @@
+# Prevent local secrets, VCS metadata, caches, and tests from leaking into the
+# image built by `COPY . .` in the Dockerfile.
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+tests/
+.github/
+docs/
+ai-docs/
+.DS_Store
+.idea/
+.vscode/
+*.log
