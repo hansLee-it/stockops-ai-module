@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 
 import pandas as pd
 import pytest
@@ -34,6 +35,34 @@ async def successful_forecast(product_id: int, days: int) -> dict[str, object]:
             }
         ],
     }
+
+
+def test_import_fails_closed_when_api_key_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AI_MODULE_API_KEY", raising=False)
+    monkeypatch.delenv("AI_MODULE_DEV_MODE", raising=False)
+
+    with pytest.raises(RuntimeError, match="AI_MODULE_API_KEY is not set"):
+        importlib.reload(main)
+
+    # Restore a valid module state for subsequent tests.
+    monkeypatch.setenv("AI_MODULE_API_KEY", "test-api-key")
+    importlib.reload(main)
+
+
+def test_import_allows_unauthenticated_in_explicit_dev_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AI_MODULE_API_KEY", raising=False)
+    monkeypatch.setenv("AI_MODULE_DEV_MODE", "true")
+
+    reloaded = importlib.reload(main)
+    assert reloaded.AI_MODULE_API_KEY == ""
+    assert reloaded.AI_MODULE_DEV_MODE is True
+
+    # Restore a valid module state for subsequent tests.
+    monkeypatch.setenv("AI_MODULE_API_KEY", "test-api-key")
+    monkeypatch.delenv("AI_MODULE_DEV_MODE", raising=False)
+    importlib.reload(main)
 
 
 def test_predict_rejects_missing_api_key(client: TestClient) -> None:
@@ -149,7 +178,7 @@ def test_predict_maps_model_failure_to_server_error(
     )
 
     assert response.status_code == 500
-    assert response.json()["detail"] == "model prediction failed"
+    assert response.json()["detail"] == "Internal server error"
 
 
 def test_evaluation_history_maps_db_failure_to_server_error(
@@ -164,7 +193,54 @@ def test_evaluation_history_maps_db_failure_to_server_error(
     response = client.get("/evaluate/history/1", headers=auth_headers())
 
     assert response.status_code == 500
-    assert response.json()["detail"] == "Database query failed"
+    assert response.json()["detail"] == "Internal server error"
+
+
+def test_evaluate_returns_metrics_on_success(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_evaluate(product_id: int, model_version: str) -> dict[str, object]:
+        return {
+            "product_id": product_id,
+            "mae": 1.5,
+            "rmse": 2.0,
+            "mape": 12.5,
+            "model_version": model_version,
+        }
+
+    monkeypatch.setattr(main, "evaluate_async", fake_evaluate)
+
+    response = client.get("/evaluate/3", headers=auth_headers())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["product_id"] == 3
+    assert body["mae"] == 1.5
+    assert body["rmse"] == 2.0
+    assert body["mape"] == 12.5
+    assert body["model_version"] == "prophet"
+
+
+def test_bulk_predict_rejects_more_than_max_products(client: TestClient) -> None:
+    payload = {"products": [{"product_id": i, "days": 1} for i in range(1, 52)]}
+
+    response = client.post("/predict/bulk", headers=auth_headers(), json=payload)
+
+    assert response.status_code == 422
+
+
+def test_bulk_predict_accepts_exactly_max_products(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(main, "forecast_async", successful_forecast)
+    payload = {"products": [{"product_id": i, "days": 1} for i in range(1, 51)]}
+
+    response = client.post("/predict/bulk", headers=auth_headers(), json=payload)
+
+    assert response.status_code == 200
+    assert len(response.json()) == 50
 
 
 def test_bulk_predict_reports_partial_failure(

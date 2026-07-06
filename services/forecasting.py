@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import threading
 from collections import OrderedDict
 from typing import Any
 
@@ -47,24 +48,27 @@ DB_CONNECT_TIMEOUT = int(os.environ.get("DB_CONNECT_TIMEOUT", "10"))
 
 # Lazy-initialized connection pool
 _db_pool: psycopg2.pool.ThreadedConnectionPool | None = None
+_db_pool_lock = threading.Lock()
 
 
 def _get_db_pool() -> psycopg2.pool.ThreadedConnectionPool:
     """Return (or create) the shared thread-safe connection pool."""
     global _db_pool
     if _db_pool is None:
-        db_url = os.environ.get("DATABASE_URL")
-        if not db_url:
-            raise RuntimeError("DATABASE_URL environment variable is not set")
-        try:
-            _db_pool = psycopg2.pool.ThreadedConnectionPool(
-                minconn=DB_POOL_MIN,
-                maxconn=DB_POOL_MAX,
-                dsn=db_url,
-                connect_timeout=DB_CONNECT_TIMEOUT,
-            )
-        except psycopg2.Error as exc:
-            raise RuntimeError(f"Failed to create connection pool: {exc}") from exc
+        with _db_pool_lock:
+            if _db_pool is None:
+                db_url = os.environ.get("DATABASE_URL")
+                if not db_url:
+                    raise RuntimeError("DATABASE_URL environment variable is not set")
+                try:
+                    _db_pool = psycopg2.pool.ThreadedConnectionPool(
+                        minconn=DB_POOL_MIN,
+                        maxconn=DB_POOL_MAX,
+                        dsn=db_url,
+                        connect_timeout=DB_CONNECT_TIMEOUT,
+                    )
+                except psycopg2.Error as exc:
+                    raise RuntimeError(f"Failed to create connection pool: {exc}") from exc
     return _db_pool
 
 
@@ -73,11 +77,17 @@ def _get_db_connection() -> psycopg2.extensions.connection:
     pool = _get_db_pool()
     try:
         conn = pool.getconn()
+    except psycopg2.Error as exc:
+        raise RuntimeError(f"Failed to get pooled connection: {exc}") from exc
+    try:
         # Set statement timeout (15s) at session level
         with conn.cursor() as cur:
             cur.execute("SET statement_timeout = '15000'")
         return conn
     except psycopg2.Error as exc:
+        # Return the (possibly broken) connection to the pool as closed so the
+        # pool slot is not leaked on a failed session setup.
+        pool.putconn(conn, close=True)
         raise RuntimeError(f"Failed to get pooled connection: {exc}") from exc
 
 
@@ -88,6 +98,22 @@ def _release_db_connection(conn: psycopg2.extensions.connection) -> None:
 
 
 _model_cache = ProphetModelCache(ttl_seconds=MODEL_CACHE_TTL_SECONDS, max_size=MODEL_CACHE_MAX_SIZE)
+
+# Per-product locks to prevent a cache stampede: concurrent requests for the same
+# uncached product would otherwise each train a model. The registry itself is
+# guarded by a plain lock so lock creation is race-free.
+_train_locks: dict[int, asyncio.Lock] = {}
+_train_locks_guard = threading.Lock()
+
+
+def _get_train_lock(product_id: int) -> asyncio.Lock:
+    """Return the (lazily created) asyncio lock for a product's training path."""
+    with _train_locks_guard:
+        lock = _train_locks.get(product_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _train_locks[product_id] = lock
+        return lock
 
 
 def _record_span_error(span: trace.Span, exc: Exception) -> None:
@@ -159,38 +185,14 @@ async def train_or_load_model_async(product_id: int) -> Any:
         span.set_attribute("model.cache_hit", False)
         MODEL_CACHE_EVENTS.labels(result="miss").inc()
 
-        df = await asyncio.to_thread(fetch_outbound_history, product_id)
-        df = _fill_missing_dates(df)
-        span.set_attribute("history.days", len(df))
+        async with _get_train_lock(product_id):
+            # Re-check the cache: another request may have trained the model while
+            # we were waiting on the lock.
+            cached = _model_cache.get(product_id)
+            if cached is not None:
+                return cached
 
-        if len(df) < MIN_HISTORY_DAYS:
-            raise ValueError(
-                f"Insufficient historical data for product {product_id}. "
-                f"Found {len(df)} days, minimum required is {MIN_HISTORY_DAYS}."
-            )
-
-        model = create_prophet_model(yearly_seasonality=True)
-        with tracer.start_as_current_span("ai.fit_prophet"), MODEL_TRAIN_DURATION.time():
-            model = await asyncio.to_thread(fit_prophet, model, df)
-        _model_cache.set(product_id, model)
-        return model
-
-
-def train_or_load_model(product_id: int) -> Any:
-    """Synchronous wrapper for backward compatibility."""
-    with tracer.start_as_current_span("ai.train_or_load_model") as span:
-        span.set_attribute("product.id", product_id)
-
-        cached = _model_cache.get(product_id)
-        if cached is not None:
-            span.set_attribute("model.cache_hit", True)
-            MODEL_CACHE_EVENTS.labels(result="hit").inc()
-            return cached
-        span.set_attribute("model.cache_hit", False)
-        MODEL_CACHE_EVENTS.labels(result="miss").inc()
-
-        try:
-            df = fetch_outbound_history(product_id)
+            df = await asyncio.to_thread(fetch_outbound_history, product_id)
             df = _fill_missing_dates(df)
             span.set_attribute("history.days", len(df))
 
@@ -202,12 +204,9 @@ def train_or_load_model(product_id: int) -> Any:
 
             model = create_prophet_model(yearly_seasonality=True)
             with tracer.start_as_current_span("ai.fit_prophet"), MODEL_TRAIN_DURATION.time():
-                model = fit_prophet(model, df)
+                model = await asyncio.to_thread(fit_prophet, model, df)
             _model_cache.set(product_id, model)
             return model
-        except Exception as exc:
-            _record_span_error(span, exc)
-            raise
 
 
 async def forecast_async(product_id: int, days: int) -> dict[str, Any]:
@@ -222,42 +221,6 @@ async def forecast_async(product_id: int, days: int) -> dict[str, Any]:
             model = await train_or_load_model_async(product_id)
             with tracer.start_as_current_span("ai.predict_future"):
                 forecast_df = await asyncio.to_thread(predict_future, model, days)
-
-            future_df = forecast_df.tail(days)
-            records = []
-            for _, row in future_df.iterrows():
-                records.append({
-                    "ds": row["ds"].strftime("%Y-%m-%d"),
-                    "yhat": round(float(row["yhat"]), 2),
-                    "yhat_lower": round(float(row["yhat_lower"]), 2),
-                    "yhat_upper": round(float(row["yhat_upper"]), 2),
-                })
-        except Exception as exc:
-            FORECAST_REQUESTS.labels(outcome="error").inc()
-            _record_span_error(span, exc)
-            raise
-
-        FORECAST_REQUESTS.labels(outcome="success").inc()
-        span.set_attribute("forecast.points", len(records))
-        return {
-            "product_id": product_id,
-            "days": days,
-            "forecast": records,
-        }
-
-
-def forecast(product_id: int, days: int) -> dict[str, Any]:
-    """Generate a demand forecast for a product."""
-    if days <= 0:
-        raise ValueError("days must be a positive integer")
-
-    with tracer.start_as_current_span("ai.forecast") as span, FORECAST_DURATION.time():
-        span.set_attribute("product.id", product_id)
-        span.set_attribute("forecast.days", days)
-        try:
-            model = train_or_load_model(product_id)
-            with tracer.start_as_current_span("ai.predict_future"):
-                forecast_df = predict_future(model, days)
 
             future_df = forecast_df.tail(days)
             records = []
@@ -356,9 +319,12 @@ async def evaluate_async(product_id: int, model_version: str = "prophet") -> dic
             with tracer.start_as_current_span("ai.fit_prophet"), MODEL_TRAIN_DURATION.time():
                 await asyncio.to_thread(model.fit, train_df)
 
-            with tracer.start_as_current_span("ai.predict"):
+            def _predict() -> pd.DataFrame:
                 future = model.make_future_dataframe(periods=len(test_df))
-                forecast_df = model.predict(future)
+                return model.predict(future)
+
+            with tracer.start_as_current_span("ai.predict"):
+                forecast_df = await asyncio.to_thread(_predict)
             pred_df = forecast_df.tail(len(test_df)).reset_index(drop=True)
             actuals = test_df["y"].values
             predictions = pred_df["yhat"].values
@@ -381,69 +347,14 @@ async def evaluate_async(product_id: int, model_version: str = "prophet") -> dic
             "model_version": model_version,
         }
 
-        _store_evaluation(product_id, result["mae"], result["rmse"], result["mape"], model_version)
-
-        if mape > MAPE_ALERT_THRESHOLD:
-            span.set_attribute("evaluation.alert", True)
-            logger.warning(
-                "AI model evaluation alert: product_id=%s MAPE=%.2f%% exceeds %.1f%% threshold (model=%s)",
-                product_id, mape, MAPE_ALERT_THRESHOLD, model_version,
-            )
-
-        return result
-
-
-def evaluate(product_id: int, model_version: str = "prophet") -> dict[str, Any]:
-    """Evaluate forecast accuracy using cross-validation on historical data."""
-    with tracer.start_as_current_span("ai.evaluate") as span:
-        span.set_attribute("product.id", product_id)
-        span.set_attribute("model.version", model_version)
-
-        try:
-            df = fetch_outbound_history(product_id)
-            df = _fill_missing_dates(df)
-            span.set_attribute("history.days", len(df))
-
-            if len(df) < MIN_HISTORY_DAYS * 2:
-                raise ValueError(
-                    f"Insufficient data for evaluation for product {product_id}. "
-                    f"Found {len(df)} days, minimum required is {MIN_HISTORY_DAYS * 2}."
-                )
-
-            split_idx = int(len(df) * EVALUATION_TRAIN_RATIO)
-            train_df = df.iloc[:split_idx]
-            test_df = df.iloc[split_idx:]
-
-            model = create_prophet_model(yearly_seasonality=True)
-            with tracer.start_as_current_span("ai.fit_prophet"), MODEL_TRAIN_DURATION.time():
-                model.fit(train_df)
-
-            with tracer.start_as_current_span("ai.predict"):
-                future = model.make_future_dataframe(periods=len(test_df))
-                forecast_df = model.predict(future)
-            pred_df = forecast_df.tail(len(test_df)).reset_index(drop=True)
-            actuals = test_df["y"].values
-            predictions = pred_df["yhat"].values
-
-            mae = float(np.mean(np.abs(actuals - predictions)))
-            rmse = float(np.sqrt(np.mean((actuals - predictions) ** 2)))
-            mape = float(np.mean(np.abs((actuals - predictions) / np.where(actuals == 0, 1, actuals))) * 100)
-        except Exception as exc:
-            _record_span_error(span, exc)
-            raise
-
-        EVALUATION_MAPE.observe(mape)
-        span.set_attribute("evaluation.mape", round(mape, 4))
-
-        result = {
-            "product_id": product_id,
-            "mae": round(mae, 4),
-            "rmse": round(rmse, 4),
-            "mape": round(mape, 4),
-            "model_version": model_version,
-        }
-
-        _store_evaluation(product_id, result["mae"], result["rmse"], result["mape"], model_version)
+        await asyncio.to_thread(
+            _store_evaluation,
+            product_id,
+            result["mae"],
+            result["rmse"],
+            result["mape"],
+            model_version,
+        )
 
         if mape > MAPE_ALERT_THRESHOLD:
             span.set_attribute("evaluation.alert", True)
